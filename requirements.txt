@@ -1,0 +1,11 @@
+﻿# Core dependencies for adaptive-ids-automl (Python 3.12). Versions pinned from the Phase 2 install.
+pandas==3.1.1
+numpy==2.5.5
+scikit-learn==1.9.1
+xgboost==3.4.1
+river==0.27.0
+streamlit==1.67.0
+matplotlib==3.11.2
+seaborn==0.13.2
+joblib==1.6.0
+pyarrow==26.0.1

@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Virtual environment
+.venv/
+venv/
+
+# Data (raw and processed files are large; folders are kept via .gitkeep)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# Trained model binaries (folders are kept via .gitkeep)
+models/*/*.joblib
+models/*/*.pkl
+models/*/*.json
+!models/*/.gitkeep
+
+# Experiment outputs
+experiments/logs/*
+!experiments/logs/.gitkeep
+experiments/results/*
+!experiments/results/.gitkeep
+
+# Reference repositories (kept as separate clones, not tracked here)
+original-ids/
+automl-reference/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
