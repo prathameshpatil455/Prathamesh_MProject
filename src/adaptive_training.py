@@ -112,6 +112,7 @@ class AdaptiveIDSRunner:
 
         self.history: list[dict[str, Any]] = []
         self.drift_events: list[dict[str, Any]] = []
+        self.model_switch_history: list[dict[str, Any]] = []
         self.y_true_all: list[np.ndarray] = []
         self.static_pred_all: list[np.ndarray] = []
         self.adaptive_pred_all: list[np.ndarray] = []
@@ -174,6 +175,7 @@ class AdaptiveIDSRunner:
         best_model = None
         best_f1 = -1.0
         best_acc = -1.0
+        candidate_leaderboard: list[dict[str, Any]] = []
 
         # Ensure contiguous 0..K-1 labels during fit and keep proba columns aligned
         all_class_ids = sorted(int(k) for k in self.class_names)
@@ -191,6 +193,11 @@ class AdaptiveIDSRunner:
             va_pred = wrapped.predict(X_va)
             va_f1 = float(f1_score(y_va, va_pred, average=avg, zero_division=0))
             va_acc = float(accuracy_score(y_va, va_pred))
+            candidate_leaderboard.append({
+                "model": name,
+                "validation_f1": round(va_f1, 4),
+                "validation_accuracy": round(va_acc, 4),
+            })
             if (va_f1, va_acc) > (best_f1, best_acc):
                 best_f1 = va_f1
                 best_acc = va_acc
@@ -208,6 +215,16 @@ class AdaptiveIDSRunner:
             self.active_model = best_model
             self.active_model_name = best_name
             self.detector.reset()
+            self.model_switch_history.append({
+                "batch_id": int(batch_id),
+                "old_model": prev_model_name,
+                "new_model": best_name,
+                "reason": "challenger_outperformed_incumbent_on_recent_validation_window",
+                "old_validation_f1": round(inc_f1, 4),
+                "new_validation_f1": round(best_f1, 4),
+                "old_validation_accuracy": round(inc_acc, 4),
+                "new_validation_accuracy": round(best_acc, 4),
+            })
 
         return {
             "batch_id": int(batch_id),
@@ -219,7 +236,11 @@ class AdaptiveIDSRunner:
             "challenger_model": best_name,
             "challenger_val_f1": round(best_f1, 4),
             "challenger_val_acc": round(best_acc, 4),
+            "candidate_leaderboard": candidate_leaderboard,
             "replaced": bool(replaced),
+            "reason": ("challenger_outperformed_incumbent" if replaced else "challenger_did_not_improve_incumbent"),
+            "old_model": prev_model_name,
+            "new_model": best_name if replaced else prev_model_name,
             "retrain_ms": round(retrain_ms, 2),
         }
 
@@ -281,6 +302,8 @@ class AdaptiveIDSRunner:
             "samples_seen": drift_res.samples_seen,
             "regime": batch.regime,
             "drift_active": batch.drift_active,
+            "expected_drift_event": batch.expected_drift_event,
+            "expected_drift_id": batch.expected_drift_id,
             "static_accuracy": round(static_acc, 4),
             "adaptive_accuracy": round(adaptive_acc, 4),
             "static_f1": round(static_f1, 4),
@@ -316,6 +339,30 @@ class AdaptiveIDSRunner:
         static_metrics = compute_classification_metrics(y_all, s_pred, s_proba, self.class_names)
         adaptive_metrics = compute_classification_metrics(y_all, a_pred, a_proba, self.class_names)
 
+        expected = [int(row["batch_id"]) for row in self.history if row.get("expected_drift_event")]
+        detected = [int(event["batch_id"]) for event in self.drift_events]
+        unused = list(detected)
+        event_details = []
+        for expected_batch in expected:
+            later_expected = [v for v in expected if v > expected_batch]
+            next_expected = min(later_expected) if later_expected else None
+            eligible = [v for v in unused if v >= expected_batch and (next_expected is None or v < next_expected)]
+            found = min(eligible) if eligible else None
+            if found is not None:
+                unused.remove(found)
+            event_details.append({
+                "expected_batch": expected_batch,
+                "detected_batch": found,
+                "detection_delay_batches": found - expected_batch if found is not None else None,
+            })
+        drift_evaluation = {
+            "expected_drift_events": len(expected),
+            "matched_events": sum(x["detected_batch"] is not None for x in event_details),
+            "missed_expected_events": sum(x["detected_batch"] is None for x in event_details),
+            "detections_outside_expected_windows": len(unused),
+            "event_details": event_details,
+        }
+
         return {
             "total_batches": len(self.history),
             "total_samples": int(len(y_all)),
@@ -323,6 +370,8 @@ class AdaptiveIDSRunner:
             "final_active_model": self.active_model_name,
             "num_drift_detections": len(self.drift_events),
             "num_model_replacements": sum(1 for e in self.drift_events if e.get("replaced")),
+            "model_switch_history": self.model_switch_history,
+            "drift_detection_evaluation": drift_evaluation,
             "static_stream_metrics": static_metrics,
             "adaptive_stream_metrics": adaptive_metrics,
             "drift_events": self.drift_events,
@@ -338,6 +387,7 @@ def run_adaptive_pipeline(
     repeat_stream: int = 1,
     seed: int = config.RANDOM_SEED,
     log_name: str = "adaptive_training",
+    randomize_chunks: bool = False,
 ) -> dict[str, Any]:
     """Execute the full Phase 5 & 6 adaptive IDS simulation and persist outputs."""
     ensure_dirs()
@@ -360,6 +410,7 @@ def run_adaptive_pipeline(
         scenario=scenario,
         seed=seed,
         repeat_stream=repeat_stream,
+        randomize_chunks=randomize_chunks,
     )
 
     runner = AdaptiveIDSRunner(
@@ -416,6 +467,7 @@ def main() -> int:
     parser.add_argument("--adwin-delta", type=float, default=config.ADWIN_DELTA)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--seed", type=int, default=config.RANDOM_SEED)
+    parser.add_argument("--randomize-chunks", action="store_true")
     args = parser.parse_args()
 
     try:
@@ -427,6 +479,7 @@ def main() -> int:
             adwin_delta=args.adwin_delta,
             repeat_stream=args.repeat,
             seed=args.seed,
+            randomize_chunks=args.randomize_chunks,
         )
     except FileNotFoundError as exc:
         print(exc)

@@ -26,7 +26,7 @@ import config  # noqa: E402
 from src.data_preprocessing import load_prepared_data  # noqa: E402
 from src.utils import log_message  # noqa: E402
 
-DRIFT_SCENARIOS = ("natural", "sudden_drift", "gradual_drift", "unseen_attack")
+DRIFT_SCENARIOS = ("natural", "sudden_drift", "gradual_drift", "unseen_attack", "multi_drift")
 
 
 @dataclass
@@ -42,6 +42,8 @@ class StreamBatch:
     drift_active: bool
     drift_intensity: float
     regime: str
+    expected_drift_event: bool = False
+    expected_drift_id: str | None = None
 
 
 def _apply_concept_shift(
@@ -95,6 +97,7 @@ class TrafficStreamSimulator:
         drift_start_fraction: float = 0.35,
         seed: int = config.RANDOM_SEED,
         repeat_stream: int = 1,
+        randomize_chunks: bool = False,
     ) -> None:
         if scenario not in DRIFT_SCENARIOS:
             raise ValueError(f"Unknown scenario '{scenario}'. Choose from {DRIFT_SCENARIOS}.")
@@ -103,6 +106,7 @@ class TrafficStreamSimulator:
         self.drift_start_fraction = drift_start_fraction
         self.seed = seed
         self.rng = np.random.default_rng(seed)
+        self.randomize_chunks = bool(randomize_chunks)
 
         if repeat_stream > 1:
             X = pd.concat([X] * repeat_stream, ignore_index=True)
@@ -116,6 +120,14 @@ class TrafficStreamSimulator:
         self.X, self.y, self.raw_labels = self._order_stream(
             X.reset_index(drop=True), np.asarray(y, dtype=int), raw_labels.reset_index(drop=True)
         )
+        if self.randomize_chunks and len(self.X) > self.batch_size:
+            chunks = [np.arange(i, min(i + self.batch_size, len(self.X)))
+                      for i in range(0, len(self.X), self.batch_size)]
+            chunk_order = self.rng.permutation(len(chunks))
+            order = np.concatenate([chunks[int(i)] for i in chunk_order])
+            self.X = self.X.iloc[order].reset_index(drop=True)
+            self.y = self.y[order]
+            self.raw_labels = self.raw_labels.iloc[order].reset_index(drop=True)
         # Choose highest-variance columns for realistic covariate/pattern drift
         variances = self.X.var(numeric_only=True).sort_values(ascending=False)
         self.shift_cols = list(variances.index[: min(6, len(variances))])
@@ -163,16 +175,40 @@ class TrafficStreamSimulator:
 
             intensity = 0.0
             regime = "Normal / Stationary"
-            if self.scenario == "sudden_drift" and batch_id >= drift_start_batch:
+            expected_event = False
+            expected_event_id = None
+            if self.scenario == "multi_drift":
+                periods = (
+                    ("drift_1", 0.20, 0.32),
+                    ("drift_2", 0.48, 0.60),
+                    ("drift_3", 0.75, 0.88),
+                )
+                for event_id, start_fraction, end_fraction in periods:
+                    first = max(1, int(self.total_batches * start_fraction))
+                    last = max(first + 1, int(self.total_batches * end_fraction))
+                    if batch_id == first:
+                        expected_event = True
+                        expected_event_id = event_id
+                    if first <= batch_id < last:
+                        intensity = 1.0
+                        regime = f"Multiple Drift: {event_id}"
+                        break
+            elif self.scenario == "sudden_drift" and batch_id >= drift_start_batch:
+                expected_event = batch_id == drift_start_batch
+                expected_event_id = "sudden_drift" if expected_event else None
                 intensity = 1.0
                 regime = "Sudden Concept Drift"
             elif self.scenario == "gradual_drift" and batch_id >= drift_start_batch:
+                expected_event = batch_id == drift_start_batch
+                expected_event_id = "gradual_drift" if expected_event else None
                 progress = (batch_id - drift_start_batch + 1) / (
                     gradual_end_batch - drift_start_batch + 1
                 )
                 intensity = float(min(1.0, max(0.15, progress)))
                 regime = f"Gradual Drift ({intensity:.0%})"
             elif self.scenario == "unseen_attack" and batch_id >= drift_start_batch:
+                expected_event = batch_id == drift_start_batch
+                expected_event_id = "unseen_attack" if expected_event else None
                 # Apply moderate feature perturbation if dataset only had one raw attack type
                 if self.raw_labels[self.y != 0].nunique() <= 1:
                     intensity = 1.0
@@ -191,6 +227,8 @@ class TrafficStreamSimulator:
                 drift_active=(intensity > 0.0 or (self.scenario == "unseen_attack" and batch_id >= drift_start_batch)),
                 drift_intensity=round(intensity, 3),
                 regime=regime,
+                expected_drift_event=expected_event,
+                expected_drift_id=expected_event_id,
             )
 
 
@@ -200,6 +238,7 @@ def main() -> int:
     parser.add_argument("--scenario", choices=DRIFT_SCENARIOS, default="sudden_drift")
     parser.add_argument("--batch-size", type=int, default=config.STREAM_BATCH_SIZE)
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--randomize-chunks", action="store_true")
     args = parser.parse_args()
 
     try:
@@ -215,6 +254,7 @@ def main() -> int:
         batch_size=args.batch_size,
         scenario=args.scenario,
         repeat_stream=args.repeat,
+        randomize_chunks=args.randomize_chunks,
     )
     log_message(
         f"Stream ready ({args.scenario}): {sim.total_rows:,} rows across {len(sim)} batches",

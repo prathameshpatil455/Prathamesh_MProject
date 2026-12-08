@@ -101,6 +101,7 @@ def _build_stream_figure(history_df: pd.DataFrame) -> plt.Figure:
     )
 
     drift_rows = history_df[history_df["drift_detected"]]
+    expected_rows = history_df[history_df["expected_drift_event"]]
     replace_rows = history_df[history_df["model_replaced"]]
 
     for i, b_id in enumerate(drift_rows["batch_id"]):
@@ -110,6 +111,11 @@ def _build_stream_figure(history_df: pd.DataFrame) -> plt.Figure:
             linestyle=":",
             linewidth=1.6,
             label="ADWIN Drift Alert" if i == 0 else None,
+        )
+    for i, b_id in enumerate(expected_rows["batch_id"]):
+        ax1.axvline(
+            b_id, color="#7D3C98", linestyle="--", linewidth=1.2,
+            label="Expected Drift Onset" if i == 0 else None,
         )
     for i, b_id in enumerate(replace_rows["batch_id"]):
         ax1.axvline(
@@ -187,6 +193,7 @@ def _init_stream_state(
     batch_size: int,
     adwin_delta: float,
     repeat_stream: int,
+    randomize_chunks: bool = False,
 ) -> None:
     """Create or reset the live simulator + AdaptiveIDSRunner in session_state."""
     data = load_prepared_data(config.PREPROCESSED_DIR)
@@ -200,6 +207,7 @@ def _init_stream_state(
         scenario=scenario,
         seed=config.RANDOM_SEED,
         repeat_stream=repeat_stream,
+        randomize_chunks=randomize_chunks,
     )
     runner = AdaptiveIDSRunner(
         initial_model=automl_bundle["model"],
@@ -213,7 +221,7 @@ def _init_stream_state(
     st.session_state["stream_cursor"] = 0
     st.session_state["stream_runner"] = runner
     st.session_state["latest_flows"] = pd.DataFrame()
-    st.session_state["stream_config"] = (scenario, batch_size, adwin_delta, repeat_stream)
+    st.session_state["stream_config"] = (scenario, batch_size, adwin_delta, repeat_stream, randomize_chunks)
 
 
 def _format_flow_table(outcome: Any, class_names: dict[str, str]) -> pd.DataFrame:
@@ -260,67 +268,94 @@ def _render_live_snapshot(
     flows_ph: Any,
     events_ph: Any,
 ) -> None:
-    """Render the current stream state into placeholder containers."""
+    """Render the current stream state with clearly separated drift and adaptation metrics."""
     runner: AdaptiveIDSRunner = st.session_state["stream_runner"]
     batches = st.session_state["stream_batches"]
     cursor = st.session_state["stream_cursor"]
 
     if not runner.history:
         banner_ph.info(
-            f"Stream ready: **{len(batches)} batches** queued. Click **▶ Start Live Stream** "
-            "or **⏭ Step 1 Batch** to watch real-time detection and ADWIN drift adaptation."
+            f"Stream ready: **{len(batches)} batches** queued. "
+            "Click **Start Live Stream** or **Step 1 Batch** to begin."
         )
         return
 
     latest = runner.history[-1]
     history_df = pd.DataFrame(runner.history)
+    completed = cursor >= len(batches)
 
     if latest["model_replaced"]:
         banner_ph.success(
-            f"🔵 **ADAPTATION COMPLETE (Batch {latest['batch_id']})**: ADWIN detected drift and "
-            f"promoted **{latest['active_model']}** in {latest['retrain_ms']:.0f} ms!"
+            f"MODEL REPLACED — Batch {latest['batch_id']}: "
+            f"the active model is now **{latest['active_model']}**."
         )
     elif latest["drift_detected"]:
         banner_ph.warning(
-            f"🟡 **CONCEPT DRIFT DETECTED (Batch {latest['batch_id']})**: ADWIN error estimate "
-            f"shifted to `{latest['adwin_estimation']:.3f}` — challenger evaluated."
+            f"ADWIN DRIFT ALERT — Batch {latest['batch_id']}. "
+            "Candidate models were evaluated; check the retraining log below."
+        )
+    elif completed:
+        banner_ph.success(
+            f"SIMULATION COMPLETE — All {len(batches)} batches processed."
         )
     elif latest["drift_active"]:
         banner_ph.warning(
-            f"🟠 **Regime: {latest['regime']}** — Batch {cursor}/{len(batches)} processed."
+            f"Regime: **{latest['regime']}** — "
+            f"Batch {cursor}/{len(batches)} processed."
         )
     else:
         banner_ph.info(
-            f"🟢 **Regime: {latest['regime']}** — Batch {cursor}/{len(batches)} processed."
+            f"Regime: **{latest['regime']}** — "
+            f"Batch {cursor}/{len(batches)} processed."
         )
 
     y_all = np.concatenate(runner.y_true_all)
     s_all = np.concatenate(runner.static_pred_all)
     a_all = np.concatenate(runner.adaptive_pred_all)
-    cum_static = float((y_all == s_all).mean())
-    cum_adap = float((y_all == a_all).mean())
+
+    cumulative_static = float((y_all == s_all).mean())
+    cumulative_adaptive = float((y_all == a_all).mean())
+
     attacks_total = int((y_all != 0).sum())
-    attacks_blocked = int(((y_all != 0) & (a_all != 0)).sum())
+    attacks_flagged = int(((y_all != 0) & (a_all != 0)).sum())
+    attacks_missed = attacks_total - attacks_flagged
+    attack_recall = attacks_flagged / attacks_total if attacks_total else 0.0
+
+    drift_alerts = len(runner.drift_events)
+    replacements = sum(
+        1 for event in runner.drift_events if event.get("replaced", False)
+    )
 
     with kpi_ph.container():
-        c1, c2, c3, c4, c5, c6 = st.columns(6)
-        c1.metric("Flows Processed", f"{len(y_all):,}", f"Batch {cursor}/{len(batches)}")
+        st.subheader("Live Stream Performance")
+        c1, c2, c3 = st.columns(3)
+        c1.metric(
+            "Flows Processed",
+            f"{len(y_all):,}",
+            f"Batch {cursor}/{len(batches)}",
+        )
         c2.metric("Active Model", latest["active_model"])
         c3.metric(
             "Adaptive Accuracy",
-            f"{cum_adap:.2%}",
-            f"{(cum_adap - cum_static):+.2%} vs Static",
+            f"{cumulative_adaptive:.2%}",
+            f"{cumulative_adaptive - cumulative_static:+.2%} vs Static",
         )
-        c4.metric("Static Accuracy", f"{cum_static:.2%}")
-        c5.metric(
-            "Drift / Replacements",
-            f"{len(runner.drift_events)} / {sum(1 for e in runner.drift_events if e.get('replaced'))}",
+
+        c4, c5, c6 = st.columns(3)
+        c4.metric("Static Accuracy", f"{cumulative_static:.2%}")
+        c5.metric("ADWIN Alerts / Model Replacements", f"{drift_alerts} / {replacements}")
+        c6.metric("Attack Flows Flagged", f"{attacks_flagged:,} / {attacks_total:,}")
+
+        st.caption(
+            f"Attack flows missed: {attacks_missed:,} | "
+            f"Attack detection recall: {attack_recall:.2%}. "
+            "Flagged means the adaptive model predicted a non-benign class."
         )
-        c6.metric(
-            "Attacks Blocked",
-            f"{attacks_blocked:,} / {attacks_total:,}",
-            f"{(attacks_blocked / attacks_total):.1%}" if attacks_total else "N/A",
-        )
+
+        if completed:
+            st.success("All stream batches have been processed.")
+        else:
+            st.caption(f"Simulation progress: {cursor} of {len(batches)} batches.")
 
     fig = _build_stream_figure(history_df)
     chart_ph.pyplot(fig, width="stretch")
@@ -329,16 +364,92 @@ def _render_live_snapshot(
     latest_flows = st.session_state.get("latest_flows")
     if latest_flows is not None and not latest_flows.empty:
         with flows_ph.container():
-            st.subheader("Live Network Flow Inspection (Latest Batch Sample)")
+            st.subheader("Live Network Flow Inspection — Latest Batch")
             st.dataframe(latest_flows, width="stretch", hide_index=True)
 
     with events_ph.container():
-        st.subheader("ADWIN Drift & Controlled Retraining Log")
-        if runner.drift_events:
-            ev_df = pd.DataFrame(runner.drift_events)
-            st.dataframe(ev_df, width="stretch", hide_index=True)
+        st.subheader("Expected vs. Detected Drift")
+
+        summary = runner.summarize()
+        drift_eval = summary.get("drift_detection_evaluation", {})
+
+        d1, d2, d3, d4 = st.columns(4)
+        d1.metric("Expected Drift Events", drift_eval.get("expected_drift_events", 0))
+        d2.metric("Matched Events", drift_eval.get("matched_events", 0))
+        d3.metric("Missed Expected Events", drift_eval.get("missed_expected_events", 0))
+        d4.metric(
+            "ADWIN Alerts Outside Expected Windows",
+            drift_eval.get("detections_outside_expected_windows", 0),
+        )
+
+        st.caption(
+            "A matched event means an ADWIN alert was associated with an expected "
+            "synthetic drift event. Alerts outside expected windows are reported "
+            "separately and are not counted as matched events."
+        )
+
+        event_details = drift_eval.get("event_details", [])
+        if event_details:
+            st.subheader("Drift Detection Delays")
+            st.dataframe(
+                pd.DataFrame(event_details),
+                width="stretch",
+                hide_index=True,
+            )
         else:
-            st.caption("No concept drift alerts triggered yet.")
+            st.info("No expected drift-event details are available yet.")
+
+        st.divider()
+        st.subheader("ADWIN Alerts and Candidate Retraining")
+
+        if runner.drift_events:
+            for index, event in enumerate(runner.drift_events, start=1):
+                old_model = event.get(
+                    "old_model",
+                    event.get("incumbent_model", "Unknown"),
+                )
+                new_model = event.get(
+                    "new_model",
+                    event.get("incumbent_model", "Unknown"),
+                )
+                replaced = event.get("replaced", False)
+
+                title = (
+                    f"Alert {index} — Batch {event.get('batch_id')} | "
+                    f"{old_model} → {new_model} | "
+                    f"{'Model replaced' if replaced else 'No replacement'}"
+                )
+
+                with st.expander(title, expanded=False):
+                    st.write("**Retraining decision**")
+                    st.write(event.get("reason", "No reason recorded."))
+
+                    leaderboard = event.get("candidate_leaderboard", [])
+                    if leaderboard:
+                        st.write("**Candidate model validation scores**")
+                        st.dataframe(
+                            pd.DataFrame(leaderboard),
+                            width="stretch",
+                            hide_index=True,
+                        )
+                    else:
+                        st.caption("No candidate leaderboard was recorded for this alert.")
+
+            if runner.model_switch_history:
+                st.subheader("Successful Model Switch History")
+                st.dataframe(
+                    pd.DataFrame(runner.model_switch_history),
+                    width="stretch",
+                    hide_index=True,
+                )
+            else:
+                st.info(
+                    "ADWIN alerts occurred, but no model replacement has been recorded."
+                )
+        else:
+            st.info("No ADWIN drift alerts have been triggered in the processed stream.")
+
+
 
 
 def _persist_stream_results(runner: AdaptiveIDSRunner, scenario: str, batch_size: int, adwin_delta: float) -> None:
@@ -408,6 +519,10 @@ def main() -> None:
             "ADWIN Sensitivity (delta)", options=[0.0005, 0.001, 0.002, 0.005, 0.01], value=0.002
         )
         repeat_stream = st.slider("Stream Length Multiplier", min_value=1, max_value=4, value=2)
+        randomize_chunks = st.checkbox(
+            "Randomize stream chunk order (experimental)", value=False,
+            help="Shuffles whole batches with a fixed seed; this does not itself create concept drift."
+        )
         delay_sec = st.slider("Live Playback Delay (sec/batch)", min_value=0.0, max_value=1.0, value=0.25, step=0.05)
 
     ready = config.PREPROCESSED_DIR.joinpath("preprocessing_metadata.json").exists() and config.AUTOML_MODEL_FILE.exists()
@@ -431,12 +546,12 @@ def main() -> None:
                 "left sidebar to initialize the IDS before starting the live stream."
             )
         else:
-            desired_cfg = (scenario, batch_size, adwin_delta, repeat_stream)
+            desired_cfg = (scenario, batch_size, adwin_delta, repeat_stream, randomize_chunks)
             if (
                 "stream_runner" not in st.session_state
                 or st.session_state.get("stream_config") != desired_cfg
             ):
-                _init_stream_state(scenario, batch_size, adwin_delta, repeat_stream)
+                _init_stream_state(scenario, batch_size, adwin_delta, repeat_stream, randomize_chunks)
 
             col_a, col_b, col_c, _ = st.columns([1.4, 1.2, 1.0, 3.0])
             run_clicked = col_a.button("▶ Start Live Stream", type="primary", width="stretch")
@@ -444,7 +559,7 @@ def main() -> None:
             reset_clicked = col_c.button("↺ Reset", width="stretch")
 
             if reset_clicked:
-                _init_stream_state(scenario, batch_size, adwin_delta, repeat_stream)
+                _init_stream_state(scenario, batch_size, adwin_delta, repeat_stream, randomize_chunks)
                 st.rerun()
 
             banner_ph = st.empty()
